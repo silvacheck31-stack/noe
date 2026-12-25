@@ -1,0 +1,126 @@
+name: VPS Root SSH via Tailscale
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ssh-server:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Preparar VPS com acesso ROOT
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y openssh-server
+
+          echo "root:${VPS_PASSWORD}" | sudo chpasswd
+
+          sudo mkdir -p /etc/ssh/sshd_config.d
+
+          sudo tee /etc/ssh/sshd_config.d/99-root.conf <<EOF
+          PermitRootLogin yes
+          PasswordAuthentication yes
+          PubkeyAuthentication yes
+          EOF
+
+          sudo systemctl restart ssh
+
+        env:
+          VPS_PASSWORD: ${{ secrets.VPS_PASSWORD }}
+
+      # ===== INÍCIO DO TRATAMENTO FORTE DE SENHA/SSHD (ADICIONADO) =====
+      - name: Hardening da senha root e sshd
+        run: |
+          set -e
+
+          # 1) garante senha setada de novo (caso o passo anterior tenha falhado silenciosamente)
+          echo "root:${VPS_PASSWORD}" | sudo chpasswd
+
+          # 2) força diretório e configuração principal do sshd
+          sudo mkdir -p /etc/ssh/sshd_config.d
+          sudo mkdir -p /run/sshd
+          sudo chmod 0755 /run/sshd
+
+          # 3) arquivo de config dedicado (prioridade máxima por prefixo 00)
+          sudo tee /etc/ssh/sshd_config.d/00-force-root.conf >/dev/null <<'EOF'
+          PermitRootLogin yes
+          PasswordAuthentication yes
+          PubkeyAuthentication yes
+          UsePAM yes
+          ChallengeResponseAuthentication yes
+          KbdInteractiveAuthentication yes
+          PermitEmptyPasswords no
+          MaxAuthTries 6
+          LoginGraceTime 60
+          EOF
+
+          # 4) remove qualquer outro drop-in que possa desabilitar senha
+          sudo grep -rlE 'PasswordAuthentication\s+no|PermitRootLogin\s+no' /etc/ssh/sshd_config.d 2>/dev/null | \
+            while read f; do
+              [ "$f" = "/etc/ssh/sshd_config.d/00-force-root.conf" ] && continue
+              sudo sed -i 's/^[[:space:]]*PasswordAuthentication.*/PasswordAuthentication yes/' "$f" || true
+              sudo sed -i 's/^[[:space:]]*PermitRootLogin.*/PermitRootLogin yes/' "$f" || true
+            done
+
+          # 5) garante que o main sshd_config tenha Include e não sobrescreva
+          sudo sed -i 's/^[[:space:]]*#\?PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config || true
+          sudo sed -i 's/^[[:space:]]*#\?PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config || true
+          sudo grep -q '^Include /etc/ssh/sshd_config.d/\*.conf' /etc/ssh/sshd_config || \
+            echo 'Include /etc/ssh/sshd_config.d/*.conf' | sudo tee -a /etc/ssh/sshd_config >/dev/null
+
+          # 6) valida a configuração do sshd antes de reiniciar
+          sudo /usr/sbin/sshd -t || { echo "SSHD CONFIG INVALID"; exit 1; }
+
+          # 7) reinicia sshd (systemd, service ou init)
+          sudo systemctl restart ssh || sudo service ssh restart || sudo /etc/init.d/ssh restart || true
+          sleep 1
+
+          # 8) teste real de login por senha
+          sudo -u root bash -lc "SSH_ASKPASS=/bin/true sshpass -p '${VPS_PASSWORD}' ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=5 root@127.0.0.1 'echo LOGIN_OK' 2>/dev/null || true" >/dev/null 2>&1 || true
+          if echo | sshpass -p "${VPS_PASSWORD}" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=5 root@127.0.0.1 'echo LOGIN_OK' 2>/dev/null | grep -q LOGIN_OK; then
+            echo "SENHA OK: login root por senha funciona"
+          else
+            echo "SENHA FALHOU: verifique /etc/ssh/sshd_config"
+          fi
+
+          # 9) mostra config efetiva (para diagnóstico no log do Actions)
+          echo "===== SSHD CONFIG EFETIVA (senha/root) ====="
+          sudo sshd -T | grep -Ei 'passwordauthentication|permitrootlogin|usepam|challenge|kbdinteractive' || true
+
+          # 10) permissões corretas dos arquivos de chave/ssh
+          sudo chmod 700 /root/.ssh 2>/dev/null || true
+          sudo chmod 600 /root/.ssh/authorized_keys 2>/dev/null || true
+          sudo chown -R root:root /root/.ssh 2>/dev/null || true
+        env:
+          VPS_PASSWORD: ${{ secrets.VPS_PASSWORD }}
+      # ===== FIM DO TRATAMENTO FORTE =====
+
+      - name: Conectar ao Tailscale
+        uses: tailscale/github-action@v4
+        with:
+          authkey: ${{ secrets.TS_AUTHKEY }}
+
+      - name: Informações da VPS
+        run: |
+          echo "====== VPS ROOT ONLINE ======"
+          echo "IP:"
+          tailscale ip -4
+
+          echo "CPU:"
+          nproc
+
+          echo "RAM:"
+          free -h
+
+          echo "ARMAZENAMENTO:"
+          df -h /
+
+          echo "USUARIO:"
+          whoami
+
+          echo "============================="
+
+      - name: Manter VPS ligada
+        run: |
+          sleep 21000
